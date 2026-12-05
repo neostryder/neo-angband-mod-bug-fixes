@@ -17,7 +17,7 @@ const baseFiles = {
   room_template: { records: loadPackRecords("room_template") as JsonRecord[] },
 };
 const packs: LoadedPack[] = [
-  { manifest: { id: "core", name: "Core", version: "1.23.0-beta.4", shape: "content" }, files: baseFiles },
+  { manifest: { id: "core", name: "Core", version: "1.23.0-beta.5", shape: "content" }, files: baseFiles },
   { manifest, files: { vault, room_template: roomTemplate as FileContribution } },
 ];
 
