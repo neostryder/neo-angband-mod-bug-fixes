@@ -47,22 +47,46 @@ import type {
   PlayerCommand,
 } from "@rpgm-tools/neo-angband-core";
 import * as neoCore from "@rpgm-tools/neo-angband-core";
-import { CapabilitySet, apiRangeVerdict, checkApi2Policies, matchCapability, validateManifest } from "@rpgm-tools/neo-angband-mod-sdk";
+import { api2PolicyEffects, apiRangeVerdict, CapabilitySet, checkApi2Policies, matchCapability, validateManifest } from "@rpgm-tools/neo-angband-mod-sdk";
 import type { Api2Hooks, ModApi2 } from "@rpgm-tools/neo-angband-mod-sdk";
 import { armourValueFloor } from "./armour-value";
 import plugin from "./plugin";
-import { specHooks } from "./spec-hooks";
+import { hookContext, specHooks } from "./spec-hooks";
 
 /** The core hooks a real game runs for these flags (see spec-hooks.ts). */
 const bugFixesHooks = (flags: Readonly<Record<string, boolean>>): ModHooks => specHooks(flags);
 
 /** What the mod contributes to the game's mod API 2 for these flags. */
 const api2Hooks = (flags: Readonly<Record<string, boolean>>): Api2Hooks =>
-  plugin.hooks({ id: "bug-fixes", flags }) ?? {};
+  plugin.hooks({ ...hookContext(), flags }) ?? {};
+
+function policyRegistrations(flags: Readonly<Record<string, boolean>>) {
+  const policies = plugin.policies({ ...hookContext(), flags });
+  expect(checkApi2Policies(policies ?? {})).toBeNull();
+  const manifest = validateManifest(JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8")));
+  expect(api2PolicyEffects(policies ?? {}, () => false).registrations).toEqual({});
+  return api2PolicyEffects(policies ?? {}, (capability) => manifest.capabilities!.includes(capability)).registrations;
+}
+
+function policyArena(seed: number) {
+  const game = startGame(pack, { seed, depth: 1 });
+  const state = game.state;
+  state.monsters.fill(null);
+  state.chunk.setMon(state.actor.grid, 0);
+  for (let y = 5; y <= 15; y++) {
+    for (let x = 5; x <= 20; x++) {
+      const grid = { x, y };
+      state.chunk.setFeat(grid, neoCore.FEAT.FLOOR);
+      state.chunk.setMon(grid, 0);
+    }
+  }
+  neoCore.placePlayer(state, { x: 8, y: 10 });
+  return game;
+}
 
 /** The game's own hook members the mod returns, given its flags and an engine. */
 const engineHooksFor = (flags: Readonly<Record<string, boolean>>): Record<string, unknown> =>
-  (plugin.engineHooks?.({ id: "bug-fixes", flags, engine: { api: "1", core: neoCore, state: undefined, registries: undefined, registry: undefined } }) ?? {}) as Record<string, unknown>;
+  (plugin.engineHooks?.({ ...hookContext(), flags, engine: { api: "1", core: neoCore, state: undefined, registries: undefined, registry: undefined } }) ?? {}) as Record<string, unknown>;
 
 function startWith(flags: Readonly<Record<string, boolean>>): string[] {
   const lines: string[] = [];
@@ -124,6 +148,7 @@ const pack: GamePack = {
 
 /** Every flag the manifest declares, all ON - what enabling the mod gives you. */
 const ALL_ON: Readonly<Record<string, boolean>> = {
+  "bugfix.combatFixes": true,
   "bugfix.textAndHistory": true,
   "bugfix.stateIntegrity": true,
   "bugfix.levelGeneration": true,
@@ -136,6 +161,7 @@ const ALL_ON: Readonly<Record<string, boolean>> = {
  * (`levelGenerated`), as are three parts of `stateIntegrity`.
  */
 const CLASS_TO_HOOKS: readonly [string, readonly string[]][] = [
+  ["bugfix.combatFixes", []],
   ["bugfix.textAndHistory", ["historyAdd", "historyDisplay", "messageText"]],
   ["bugfix.stateIntegrity", ["saveNoiseScent", "objectListTiebreak"]],
   ["bugfix.levelGeneration", []],
@@ -294,7 +320,18 @@ describe("the bug-fixes mod's entry point", () => {
       CLASS_TO_HOOKS.map(([flag]) => [flag, false]),
     );
     expect(api2Hooks(allOff)).toEqual({});
-    expect(plugin.policies({ id: "bug-fixes", flags: allOff })).toBeUndefined();
+    expect(plugin.policies({ ...hookContext(), flags: allOff })).toBeUndefined();
+  });
+
+  it("The policy tables retain every enabled class when the flags are combined", () => {
+    const state = plugin.policies({ ...hookContext(), flags: { "bugfix.stateIntegrity": true } });
+    const combat = plugin.policies({ ...hookContext(), flags: { "bugfix.combatFixes": true } });
+    const level = plugin.policies({ ...hookContext(), flags: { "bugfix.levelGeneration": true } });
+    const armour = plugin.policies({ ...hookContext(), flags: { "bugfix.armourValueFloor": true } });
+    const combined = plugin.policies({ ...hookContext(), flags: { ...ALL_ON, "bugfix.armourValueFloor": true } });
+    expect(combined).toEqual({ ...state, ...combat, ...level, ...armour });
+    expect(Object.keys(combined!)).toHaveLength(12);
+    expect(checkApi2Policies(combined)).toBeNull();
   });
 
   it("installs exactly the hooks each class needs, and no other", () => {
@@ -353,9 +390,9 @@ describe("the six atomic flags survive the class regroup through rule and sectio
    * What actually needed to survive the six-flags-to-three regroup is
    * PLAYER TOGGLE STATE. The host
    * resolves rule and section choices from its own store, keyed by flag name.
-   * Four retired rules retain `renamedRuleFlags`; the Text and history rule
-   * became a content section, so its own legacy rule and its two predecessors
-   * use that section's `renamedSectionFlags` instead.
+   * Three retired rules retain `renamedRuleFlags`; Text and history and Level
+   * generation use `renamedSectionFlags` to keep choices across the move to
+   * content sections.
    */
   const manifestDocument = JSON.parse(
     readFileSync(new URL("./manifest.json", import.meta.url), "utf8"),
@@ -379,13 +416,32 @@ describe("the six atomic flags survive the class regroup through rule and sectio
     expect((plugin as Record<string, unknown>)["migrateBag"]).toBeUndefined();
   });
 
-  it("keeps non-content rule renames pointed at current rules", () => {
-    expect(manifestRaw.renamedRuleFlags).toEqual(EXPECTED_RENAMES);
-    const currentFlags = new Set(manifestRaw.rules.map((r) => r.flag));
+  it("keeps every retired flag pointed at its current rule or section", () => {
+    const sectionRenames = Object.fromEntries(manifestRaw.sections.flatMap((s) =>
+      (s.renamedSectionFlags ?? []).filter((old) => old !== s.flag && old in EXPECTED_RENAMES)
+        .map((old) => [old, s.flag ?? s.id]),
+    ));
+    expect({ ...manifestRaw.renamedRuleFlags, ...sectionRenames }).toEqual(EXPECTED_RENAMES);
+    const currentFlags = new Set([
+      ...manifestRaw.rules.map((r) => r.flag),
+      ...manifestRaw.sections.map((s) => s.flag ?? s.id),
+    ]);
     for (const [oldFlag, newFlag] of Object.entries(EXPECTED_RENAMES)) {
-      expect(currentFlags.has(newFlag), `${newFlag} must still be a declared rule`).toBe(true);
-      expect(currentFlags.has(oldFlag), `${oldFlag} must NOT still be a declared rule`).toBe(false);
+      expect(currentFlags.has(newFlag), `${newFlag} must still be a declared toggle`).toBe(true);
+      expect(currentFlags.has(oldFlag), `${oldFlag} must NOT still be a declared toggle`).toBe(false);
     }
+  });
+
+  it("moves Level generation's current and original choices to its content section", () => {
+    const section = manifestRaw.sections.find((s) => s.id === "bugfix-level-generation");
+    expect(section?.flag).toBe("bugfix.levelGeneration");
+    expect(section?.renamedSectionFlags).toEqual(["bugfix.levelGeneration", "bugfix.stairsReachable"]);
+    expect(manifestRaw.rules.some((r) => r.flag === "bugfix.levelGeneration")).toBe(false);
+    expect(manifestRaw.renamedRuleFlags).toEqual({
+      "bugfix.noiseScentSave": "bugfix.stateIntegrity",
+      "bugfix.objectListOrder": "bugfix.stateIntegrity",
+      "bugfix.duplicateArtifact": "bugfix.stateIntegrity",
+    });
   });
 
   it("moves Text and history's legacy rule choices to its content section", () => {
@@ -412,10 +468,10 @@ describe("the six atomic flags survive the class regroup through rule and sectio
     expect(Object.keys(manifestDocument)).toEqual(["format", "schemaVersion", "data"]);
     expect(manifestDocument.schemaVersion).toBe(2);
     expect(manifest.api).toBe(plugin.api);
-    expect(manifest.api).toBe(">=2.0.0 <3.0.0");
+    expect(manifest.api).toBe(">=2.4.0 <3.0.0");
     expect(manifest.runtime).toBe("in-process");
     expect(manifest.entry).toBe("plugin.js");
-    expect(manifest.capabilities).toEqual(["engine:access", "registry:tval", "registry:command"]);
+    expect(manifest.capabilities).toEqual(["engine:access", "registry:command", "registry:effect-info", "registry:monster", "registry:projection", "registry:room", "registry:rune", "registry:tval"]);
     const grant = matchCapability("registry:tval");
     expect(grant?.parsed).toEqual({ kind: "registry", domain: "tval" });
     expect(grant?.entry.tiers).toContain("first-party");
@@ -598,6 +654,263 @@ describe("#6665: raw player notes expand after history storage", () => {
     expect(entryAfterReload).toMatchObject({ event: expanded.slice(0, 79) });
     expect(entryAfterReload.event).toHaveLength(79);
     expect(entryAfterReload.event).not.toMatch(/"$/);
+  });
+});
+
+describe("0347703f7: flag intersection results - bugfix.stateIntegrity", () => {
+  function contextFor(flags: Readonly<Record<string, boolean>>): neoCore.FlagSetContext {
+    const policy = policyRegistrations(flags).flagIntersectionResult;
+    return policy ? { flagIntersectionResult: () => policy === "removedBits" } : {};
+  }
+
+  it.each([
+    [{}, false],
+    [{ "bugfix.stateIntegrity": false }, false],
+    [{ "bugfix.combatFixes": true }, false],
+    [{ "bugfix.levelGeneration": true }, false],
+    [{ "bugfix.stateIntegrity": true }, true],
+  ] as const)("requests rune access only for State integrity fixes: %j", (flags, enabled) => {
+    const policies = plugin.policies({ ...hookContext(), flags }) ?? {};
+    const grant = vi.fn((_capability: string) => true);
+    const effects = api2PolicyEffects(policies, grant);
+    expect(grant.mock.calls.some(([capability]) => capability === "registry:rune")).toBe(enabled);
+    expect(effects.registrations.flagIntersectionResult).toBe(enabled ? "removedBits" : undefined);
+    expect(policyRegistrations(flags).flagIntersectionResult).toBe(enabled ? "removedBits" : undefined);
+    expect(api2PolicyEffects(policies, (capability) => capability !== "registry:rune").registrations.flagIntersectionResult).toBeUndefined();
+  });
+
+  it.each([
+    [0x00, 0x00, false, false],
+    [0x00, 0x03, true, false],
+    [0x01, 0x03, true, false],
+    [0x03, 0x03, false, false],
+    [0x03, 0x01, true, true],
+    [0x03, 0x04, true, true],
+  ])("reports removed bits for %i intersect %i without changing mutation", (left, right, faithful, fixed) => {
+    for (const enabled of [false, true]) {
+      const context = contextFor({ "bugfix.stateIntegrity": enabled });
+      const bits = Uint8Array.of(0, left as number);
+      expect(neoCore.flagInter(bits, Uint8Array.of(0, right as number), context)).toBe(enabled ? fixed : faithful);
+      expect(Array.from(bits)).toEqual([0, (left as number) & (right as number)]);
+    }
+  });
+
+  it("passes the context through masks, wrapper intersections, and clones", () => {
+    for (const enabled of [false, true]) {
+      const context = contextFor({ "bugfix.stateIntegrity": enabled });
+      const subset = FlagSet.forFlags(16, context);
+      subset.on(9);
+      const superset = new FlagSet(Uint8Array.of(0, 3));
+      const clone = subset.clone();
+      expect(subset.inter(superset)).toBe(!enabled);
+      expect(subset.mask(9, 10)).toBe(!enabled);
+      expect(clone.inter(superset)).toBe(!enabled);
+      expect(neoCore.flagsMask(clone.bits, context, 9, 10)).toBe(!enabled);
+      expect(Array.from(subset.bits)).toEqual([0, 1]);
+      expect(Array.from(clone.bits)).toEqual([0, 1]);
+    }
+    expect(neoCore.flagInter(Uint8Array.of(1), Uint8Array.of(3))).toBe(true);
+    expect(neoCore.flagsMask(Uint8Array.of(1), 1, 2)).toBe(true);
+  });
+});
+
+describe("e71cc96e8: experience updates - bugfix.stateIntegrity", () => {
+  it.each([
+    [{}, false],
+    [{ "bugfix.stateIntegrity": false }, false],
+    [{ "bugfix.combatFixes": true }, false],
+    [{ "bugfix.levelGeneration": true }, false],
+    [{ "bugfix.stateIntegrity": true }, true],
+  ] as const)("gates experience updates on State integrity and command access: %j", (flags, enabled) => {
+    const policies = plugin.policies({ ...hookContext(), flags }) ?? {};
+    const grant = vi.fn((_capability: string) => true);
+    const effects = api2PolicyEffects(policies, grant);
+    expect(grant.mock.calls.some(([capability]) => capability === "registry:command")).toBe(enabled);
+    expect(effects.registrations.experienceUpdates).toBe(enabled ? "levelChangeOnly" : undefined);
+    expect(policyRegistrations(flags).experienceUpdates).toBe(enabled ? "levelChangeOnly" : undefined);
+    expect(api2PolicyEffects(policies, (capability) => capability !== "registry:command").registrations.experienceUpdates).toBeUndefined();
+  });
+
+  it.each([
+    ["gain within level", 1, 0, 0, 1, false, 1],
+    ["loss within level", 2, 15, 15, -1, false, 2],
+    ["gain levels", 1, 0, 0, 45, false, 4],
+    ["lose levels", 4, 45, 45, -40, false, 1],
+    ["permanent loss", 4, 45, 45, -40, true, 1],
+    ["maximum level only", 1, 0, 45, 1, false, 1],
+  ] as const)("updates derived state only after a level change: %s", (_name, level, exp, maxExp, amount, permanent, expectedLevel) => {
+    const outcomes = [];
+    for (const enabled of [false, true]) {
+      const game = policyArena(7171);
+      const p = game.state.actor.player;
+      p.expFactor = 100;
+      p.lev = level;
+      p.maxLev = level;
+      p.exp = exp;
+      p.maxExp = maxExp;
+      const onLevelChange = vi.fn();
+      const msg = vi.fn();
+      const onGainLevel = vi.fn();
+      const policy = policyRegistrations({ "bugfix.stateIntegrity": enabled }).experienceUpdates;
+      const deps: neoCore.ExpDeps = {
+        rng: game.state.rng, onLevelChange, msg, onGainLevel,
+        ...(policy ? { experienceUpdates: () => policy === "levelChangeOnly" } : {}),
+      };
+      if (amount >= 0) neoCore.playerExpGain(p, amount, deps);
+      else neoCore.playerExpLose(p, -amount, permanent, deps);
+      expect(p.lev).toBe(expectedLevel);
+      expect(onLevelChange).toHaveBeenCalledTimes(!enabled || expectedLevel !== level ? 1 : 0);
+      outcomes.push({ player: JSON.parse(JSON.stringify(p)), rng: game.state.rng.getState(), messages: msg.mock.calls, gains: onGainLevel.mock.calls.map(([, lev]) => lev) });
+    }
+    expect(outcomes[1]).toEqual(outcomes[0]);
+  });
+});
+
+describe("caff97e09: save-load rehydration - bugfix.stateIntegrity", () => {
+  function hooksFor(enabled: boolean): ModHooks {
+    const flags = { "bugfix.stateIntegrity": enabled };
+    const policy = policyRegistrations(flags).loadRehydration;
+    return { ...bugFixesHooks(flags), ...(policy ? { loadRehydration: () => policy.objectKnowledge && policy.noise === "restoreOrRebuild" } : {}) };
+  }
+
+  it.each([
+    [{}, false],
+    [{ "bugfix.stateIntegrity": false }, false],
+    [{ "bugfix.combatFixes": true }, false],
+    [{ "bugfix.levelGeneration": true }, false],
+    [{ "bugfix.stateIntegrity": true }, true],
+  ] as const)("gates rehydration on State integrity and rune access: %j", (flags, enabled) => {
+    const policies = plugin.policies({ ...hookContext(), flags }) ?? {};
+    const grant = vi.fn((_capability: string) => true);
+    const effects = api2PolicyEffects(policies, grant);
+    expect(grant.mock.calls.some(([capability]) => capability === "registry:rune")).toBe(enabled);
+    const expected = enabled ? { objectKnowledge: true, noise: "restoreOrRebuild" } : undefined;
+    expect(effects.registrations.loadRehydration).toEqual(expected);
+    expect(policyRegistrations(flags).loadRehydration).toEqual(expected);
+    expect(api2PolicyEffects(policies, (capability) => capability !== "registry:rune").registrations.loadRehydration).toBeUndefined();
+  });
+
+  function noiseSave(covertTracks: boolean) {
+    const game = policyArena(9797);
+    game.state.modHooks = hooksFor(true);
+    neoCore.makeNoise(game.state.chunk, { grid: { x: 9, y: 10 }, covertTracks });
+    const noise = Array.from(game.state.chunk.noise);
+    expect(noise.some((n) => n > 0)).toBe(true);
+    neoCore.placePlayer(game.state, { x: 12, y: 10 });
+    game.state.actor.player.timed[neoCore.timedNameToIdx("COVERTRACKS")] = covertTracks ? 0 : 10;
+    const saved = JSON.parse(JSON.stringify(saveGame(game))) as ReturnType<typeof saveGame>;
+    return { saved, noise };
+  }
+
+  it.each([false, true])("rebuilds missing noise from the historical source and falloff, covered %s", (covered) => {
+    const { saved, noise } = noiseSave(covered);
+    expect(saved.chunk!.noiseSource).toEqual({ x: 9, y: 10, increment: covered ? 4 : 1 });
+    const { noise: _noise, scent: _scent, ...chunk } = saved.chunk!;
+    const document = { ...saved, chunk };
+    const fixed = loadGame(pack, document, undefined, { modHooks: hooksFor(true) });
+    const faithful = loadGame(pack, document, undefined, { modHooks: hooksFor(false) });
+    expect(Array.from(fixed.state.chunk.noise)).toEqual(noise);
+    expect(Array.from(faithful.state.chunk.noise).every((n) => n === 0)).toBe(true);
+    expect(Array.from(fixed.state.chunk.scent).every((n) => n === 0)).toBe(true);
+    expect(fixed.state.rng.getState()).toEqual(faithful.state.rng.getState());
+  });
+
+  it.each([false, true])("preserves saved heatmaps even when all values are zero: %s", (silent) => {
+    const { saved } = noiseSave(false);
+    if (silent) saved.chunk!.noise!.fill(0);
+    saved.chunk!.scent![10 * saved.chunk!.width + 9] = 42;
+    for (const enabled of [false, true]) {
+      const restored = loadGame(pack, saved, undefined, { modHooks: hooksFor(enabled) });
+      expect(Array.from(restored.state.chunk.noise)).toEqual(saved.chunk!.noise);
+      expect(Array.from(restored.state.chunk.scent)).toEqual(saved.chunk!.scent);
+    }
+  });
+
+  it("keeps a save without noise or source history silent until world processing resumes", () => {
+    const { saved } = noiseSave(false);
+    const { noise: _noise, scent: _scent, noiseSource: _source, ...chunk } = saved.chunk!;
+    const restored = loadGame(pack, { ...saved, chunk }, undefined, { modHooks: hooksFor(true) });
+    expect(restored.state.chunk.noiseSource).toBeUndefined();
+    expect(Array.from(restored.state.chunk.noise).every((n) => n === 0)).toBe(true);
+    neoCore.processWorld(restored.state);
+    expect(Array.from(restored.state.chunk.noise).some((n) => n > 0)).toBe(true);
+  });
+
+  it.each([
+    { x: 0, y: 0, increment: 1 },
+    { x: -1, y: 10, increment: 1 },
+    { x: 9.5, y: 10, increment: 1 },
+    { x: 9, y: 10, increment: 2 },
+  ])("does not reconstruct noise from invalid history: %j", (noiseSource) => {
+    const { saved } = noiseSave(false);
+    const { noise: _noise, scent: _scent, ...chunk } = saved.chunk!;
+    const document = { ...saved, chunk: { ...chunk, noiseSource } } as ReturnType<typeof saveGame>;
+    const restored = loadGame(pack, document, undefined, { modHooks: hooksFor(true) });
+    expect(Array.from(restored.state.chunk.noise).every((n) => n === 0)).toBe(true);
+  });
+
+  it.each(["floor", "pack", "equipment"])("restores only learned jewelry knowledge for %s objects", (location) => {
+    for (const learned of [false, true]) {
+      const game = policyArena(9797);
+      const { state } = game;
+      const reg = game.booted.registries.objects;
+      const kind = reg.kinds.find((k) => k.tval === neoCore.TV.RING && k.name.includes("Free Action"))!;
+      expect(kind).toBeDefined();
+      const obj = objectPrep(new Rng(1), reg, game.booted.registries.constants, kind, 0, "minimise");
+      obj.notice |= neoCore.OBJ_NOTICE.ASSESSED;
+      const runes = neoCore.buildRuneList(state.runeEnv);
+      if (learned) {
+        for (const rune of runes) neoCore.playerLearnRune(state.actor.player, state.runeEnv, rune, false);
+      } else {
+        state.actor.player.objKnown.flags.wipe();
+      }
+      expect(neoCore.objectRunesKnown(state.actor.player, state.runeEnv, obj, runes.filter((r) => r.variety !== "curse"))).toBe(learned);
+      if (location === "floor") {
+        expect(neoCore.floorCarry(state, { x: 9, y: 10 }, obj)).toBe(true);
+      } else {
+        const handle = neoCore.gearAdd(state.gear, obj);
+        if (location === "pack") state.gear.pack.push(handle);
+        else state.actor.player.equipment[state.actor.player.body.slots.findIndex((slot) => slot.type === "RING")] = handle;
+      }
+      game.flavor.restore({ aware: [], tried: [] });
+      const saved = JSON.parse(JSON.stringify(saveGame(game))) as ReturnType<typeof saveGame>;
+      for (const enabled of [false, true]) {
+        const restored = loadGame(pack, saved, undefined, { modHooks: hooksFor(enabled) });
+        const restoredKind = restored.booted.registries.objects.kinds.find((k) => k.kidx === kind.kidx)!;
+        expect(restored.flavor.isAware(restoredKind)).toBe(enabled && learned);
+      }
+    }
+  });
+
+  it.each([false, true])("restores curse-template combat knowledge only for learned runes: %s", (learned) => {
+    const game = policyArena(9797);
+    const { state } = game;
+    const reg = game.booted.registries.objects;
+    const index = reg.curses.findIndex((curse) => curse !== null && curse.obj.toH !== 0);
+    expect(index).toBeGreaterThan(0);
+    const curse = reg.curses[index]!;
+    const kind = reg.kinds.find((k) => k.tval === neoCore.TV.RING && k.name.includes("Free Action"))!;
+    const obj = objectPrep(new Rng(1), reg, game.booted.registries.constants, kind, 0, "minimise");
+    obj.notice |= neoCore.OBJ_NOTICE.ASSESSED;
+    obj.curses = Array.from({ length: reg.curses.length }, () => ({ power: 0, timeout: 0 }));
+    obj.curses[index]!.power = 50;
+    const p = state.actor.player;
+    p.objKnown.toH = learned ? 1 : 0;
+    p.objKnown.curses[index] = 1;
+    p.equipment[p.body.slots.findIndex((slot) => slot.type === "RING")] = neoCore.gearAdd(state.gear, obj);
+    const saved = JSON.parse(JSON.stringify(saveGame(game))) as ReturnType<typeof saveGame>;
+    const fixed = loadGame(pack, saved, undefined, { modHooks: hooksFor(true) });
+    const faithful = loadGame(pack, saved, undefined, { modHooks: hooksFor(false) });
+    expect(fixed.state.knownPlayerState!.toH - faithful.state.knownPlayerState!.toH).toBe(learned ? curse.obj.toH : 0);
+    expect(fixed.state.playerState).toEqual(faithful.state.playerState);
+  });
+
+  it("skips rehydration for dead characters", () => {
+    const { saved } = noiseSave(false);
+    const { noise: _noise, scent: _scent, ...chunk } = saved.chunk!;
+    const restored = loadGame(pack, { ...saved, chunk, isDead: true }, undefined, { modHooks: hooksFor(true) });
+    expect(restored.state.isDead).toBe(true);
+    expect(Array.from(restored.state.chunk.noise).every((n) => n === 0)).toBe(true);
   });
 });
 
@@ -826,6 +1139,508 @@ describe("#4666: packOverflowVictim redirects to the item that left the quiver (
   });
 });
 
+describe("monster archery - bugfix.combatFixes (#6710)", () => {
+  it.each([0, 3, 4, 25, 26, 50, 100])("Core uses the upstream threshold at frequency %i, only while on", (frequency) => {
+    const game = startGame(pack, { seed: 6710, depth: 1 });
+    const race = game.booted.registries.monsters.races.find((r) => r.name === "kobold archer")!;
+    expect(race).toBeDefined();
+    const mon = neoCore.blankMonster({ ...race, freqInnate: frequency });
+    const policy = policyRegistrations({ "bugfix.combatFixes": true }).monsterArcheryFrequency;
+    expect(policy).toEqual({ greaterThan: 25 });
+    const lovesArchery = (freq: number) => freq > policy!.greaterThan;
+    expect(neoCore.monsterLovesArchery(mon, lovesArchery)).toBe(frequency > 25);
+    mon.race = { ...mon.race, spellFlags: new FlagSet(race.spellFlags.size) };
+    expect(neoCore.monsterLovesArchery(mon, lovesArchery)).toBe(false);
+    mon.race = { ...race, freqInnate: frequency };
+    expect(policyRegistrations({ "bugfix.combatFixes": false }).monsterArcheryFrequency).toBeUndefined();
+    expect(policyRegistrations({ "bugfix.stateIntegrity": true }).monsterArcheryFrequency).toBeUndefined();
+    expect(neoCore.monsterLovesArchery(mon)).toBe(frequency < 4);
+  });
+});
+
+describe("6772cd485: missile critical inputs - bugfix.combatFixes (#6742)", () => {
+  it.each([
+    [{}, false],
+    [{ "bugfix.combatFixes": false }, false],
+    [{ "bugfix.stateIntegrity": true }, false],
+    [{ "bugfix.levelGeneration": true }, false],
+    [{ "bugfix.combatFixes": true }, true],
+  ] as const)("requests effect-info only for Combat fixes: %j", (flags, enabled) => {
+    const policies = plugin.policies({ ...hookContext(), flags }) ?? {};
+    const grant = vi.fn((_capability: string) => true);
+    const effects = api2PolicyEffects(policies, grant);
+    expect(grant.mock.calls.some(([capability]) => capability === "registry:effect-info")).toBe(enabled);
+    expect(effects.registrations.missileCritFromState).toBe(enabled ? true : undefined);
+    expect(policyRegistrations(flags).missileCritFromState).toBe(enabled ? true : undefined);
+    expect(api2PolicyEffects(policies, (capability) => capability !== "registry:effect-info").registrations.missileCritFromState).toBeUndefined();
+  });
+
+  function fixture(launched: boolean) {
+    const game = policyArena(6742);
+    const { state } = game;
+    const reg = game.booted.registries.objects;
+    const constants = game.booted.registries.constants;
+    const kind = reg.kinds.find((k) => k.tval === (launched ? neoCore.TV.ARROW : neoCore.TV.SHOT))!;
+    const obj = objectPrep(new Rng(1), reg, constants, kind, 0, "minimise");
+    obj.flags.on(neoCore.OF.THROWING);
+    const deps = neoCore.makeObjectInfoDeps(state, obj, { constants, projections: [] }, true);
+    const derived = deps.deriveState(deps.equipObjects, 0, 0);
+    deps.currentState = { ...derived, skills: derived.skills.slice(), ammoTval: obj.tval, ammoMult: 2, numShots: 10 };
+    deps.bow = launched ? objectPrep(new Rng(1), reg, constants, reg.kinds.find((k) => k.tval === neoCore.TV.BOW)!, 0, "minimise") : null;
+    deps.deriveState = () => derived;
+    const policy = policyRegistrations({ "bugfix.combatFixes": true }).missileCritFromState;
+    const read = (enabled: boolean) => {
+      deps.hooks = enabled && policy ? { missileCritFromState: () => policy } : {};
+      const info = neoCore.objectCombatInfo(obj, deps)!;
+      return launched ? info.damage!.normal : info.thrownDamage!.normal;
+    };
+    return { state, deps, derived, read };
+  }
+
+  it.each([true, false])("uses the inspection to-hit with stock skill coefficients, launched %s", (launched) => {
+    const { state, deps, derived, read } = fixture(launched);
+    derived.toH = 1000;
+    deps.currentState.toH = 0;
+    const before = state.rng.getState();
+    const faithful = read(false);
+    const fixed = read(true);
+    expect(fixed).toBeGreaterThan(faithful);
+    deps.currentState.toH = 1000;
+    expect(read(false)).toBe(fixed);
+    expect(state.rng.getState()).toEqual(before);
+  });
+
+  it.each([true, false])("uses the inspection skill independently of live skill, launched %s", (launched) => {
+    const { deps, derived, read } = fixture(launched);
+    const skill = launched ? neoCore.SKILL.TO_HIT_BOW : neoCore.SKILL.TO_HIT_THROW;
+    const coefficient = launched ? "chanceLaunchedTohSkillScl" : "chanceThrownTohSkillScl";
+    const original = neoCore.RANGED_CRIT[coefficient];
+    /* Stock skill coefficients are zero, so a nonzero coefficient exposes the input. */
+    Reflect.set(neoCore.RANGED_CRIT, coefficient, 40);
+    try {
+      derived.skills[skill] = 100;
+      deps.currentState.skills[skill] = 0;
+      const faithful = read(false);
+      const fixed = read(true);
+      expect(fixed).toBeGreaterThan(faithful);
+      deps.currentState.skills[skill] = 100;
+      expect(read(false)).toBe(fixed);
+      expect(read(true)).toBe(fixed);
+    } finally {
+      Reflect.set(neoCore.RANGED_CRIT, coefficient, original);
+    }
+  });
+
+  it.each([true, false])("keeps O-combat inspection unchanged, launched %s", (launched) => {
+    const { deps, derived, read } = fixture(launched);
+    deps.percentDamage = true;
+    derived.toH = 1000;
+    deps.currentState.toH = 0;
+    expect(read(true)).toBe(read(false));
+  });
+});
+
+describe("FORCE blast center - bugfix.combatFixes (#6747)", () => {
+  it.each([
+    ["ball", 2, 0],
+    ["bolt", 0, 0],
+    ["beam", 0, neoCore.PROJECT.BEAM],
+  ] as const)("Core computes the upstream center for a %s, only while on", (_name, radius, flags) => {
+    const { state } = policyArena(6747);
+    const origin = state.actor.grid;
+    const finish = { x: 12, y: 10 };
+    for (const enabled of [false, true]) {
+      const policy = policyRegistrations({ "bugfix.combatFixes": enabled }).forceFromBlastCenter;
+      expect(policy).toBe(enabled ? true : undefined);
+      const blast = neoCore.computeProjection(state.chunk, {
+        origin, finish, rad: radius, typ: neoCore.PROJ.FORCE, flg: flags,
+        maxRange: state.z.maxRange, dam: 20,
+        ...(policy ? { forceFromBlastCenter: policy } : {}),
+      });
+      expect(blast.centre).toEqual(enabled && (radius === 0 || flags) ? origin : finish);
+    }
+  });
+
+  it.each([false, true])("Core thrusts a monster from the selected center with combat fixes %s", (enabled) => {
+    const game = policyArena(6747);
+    const state = game.state;
+    const origin = state.actor.grid;
+    const centre = { x: 12, y: 10 };
+    const race = game.booted.registries.monsters.races.find((r) => r.name === "kobold archer")!;
+    const mon = neoCore.blankMonster(race);
+    mon.midx = 1;
+    mon.grid = { x: 11, y: 10 };
+    mon.hp = mon.maxhp = 100;
+    state.monsters[1] = mon;
+    state.chunk.setMon(mon.grid, 1);
+    const policy = policyRegistrations({ "bugfix.combatFixes": enabled }).forceFromBlastCenter;
+    expect(policy).toBe(enabled ? true : undefined);
+    state.modHooks = policy ? { forceFromBlastCenter: () => policy } : {};
+    const thrusts: [neoCore.Loc, neoCore.Loc, number][] = [];
+    neoCore.castProjection(state, {
+      projections: game.booted.registries.projections!, maxRange: state.z.maxRange,
+      playerActor: neoCore.basicPlayerActor(state),
+      hooks: { monster: { thrustAway: (from, target, grids) => thrusts.push([from, target, grids]) } },
+    }, neoCore.playerCastSource(state), centre, 20, neoCore.PROJ.FORCE, neoCore.PROJECT.KILL, 2);
+    expect(thrusts).toEqual([[enabled ? centre : origin, mon.grid, 3]]);
+    expect(mon.hp).toBe(90);
+  });
+
+  it.each([false, true])("Core handles a target at the blast center with combat fixes %s", (enabled) => {
+    const { state } = policyArena(6747);
+    const target = { ...state.actor.grid };
+    const policy = policyRegistrations({ "bugfix.combatFixes": enabled }).forceFromBlastCenter;
+    expect(policy).toBe(enabled ? true : undefined);
+    state.modHooks = policy ? { forceFromBlastCenter: () => policy } : {};
+    const draw = vi.spyOn(state.rng, "randint0");
+    neoCore.thrustAway(state, target, target, 1);
+    expect(draw.mock.calls).toEqual(enabled ? [[8], [8]] : [[8]]);
+    expect(neoCore.locEq(state.actor.grid, target)).toBe(false);
+    draw.mockRestore();
+  });
+});
+
+describe("27a260501: forced-descent stairs - bugfix.levelGeneration (#6700)", () => {
+  function hooksFor(flags: Readonly<Record<string, boolean>>): ModHooks {
+    const policy = policyRegistrations(flags).forcedDescentStairs;
+    return { ...bugFixesHooks(flags), ...(policy ? { forcedDescentStairs: () => policy } : {}) };
+  }
+
+  it.each([
+    [{}, false],
+    [{ "bugfix.levelGeneration": false }, false],
+    [{ "bugfix.combatFixes": true }, false],
+    [{ "bugfix.stateIntegrity": true }, false],
+    [{ "bugfix.levelGeneration": true }, true],
+  ] as const)("requests room access only for Level generation fixes: %j", (flags, enabled) => {
+    const policies = plugin.policies({ ...hookContext(), flags }) ?? {};
+    const grant = vi.fn((_capability: string) => true);
+    const effects = api2PolicyEffects(policies, grant);
+    expect(grant.mock.calls.some(([capability]) => capability === "registry:room")).toBe(enabled);
+    expect(effects.registrations.forcedDescentStairs).toBe(enabled ? true : undefined);
+    expect(policyRegistrations(flags).forcedDescentStairs).toBe(enabled ? true : undefined);
+    expect(api2PolicyEffects(policies, (capability) => capability !== "registry:room").registrations.forcedDescentStairs).toBeUndefined();
+  });
+
+  function generate(flags: Readonly<Record<string, boolean>>, forceDescend: boolean, options: neoCore.GenerateOptions = {}) {
+    const { registries: reg } = policyArena(6700).booted;
+    return neoCore.generateLevel(new Rng(6700), 30, {
+      reg: reg.features, constants: reg.constants, rooms: reg.rooms, profiles: reg.profiles,
+      objDeps: null, monDeps: null, hooks: hooksFor(flags),
+    }, { profileName: "classic", forceDescend, ...options });
+  }
+
+  function stairs(g: neoCore.Gen, feat: number) {
+    return g.joins.filter((join) => join.feat === feat);
+  }
+
+  function fingerprint(g: neoCore.Gen) {
+    const terrain = [];
+    for (let y = 0; y < g.c.height; y++) {
+      for (let x = 0; x < g.c.width; x++) {
+        const grid = { x, y };
+        terrain.push([g.c.feat(grid), Array.from(g.c.info(grid).bits)]);
+      }
+    }
+    return { terrain, spot: g.playerSpot, joins: g.joins, rng: g.rng.getState() };
+  }
+
+  it.each(["classic", "cavern", "labyrinth"])("suppresses new up stairs in the %s profile only while on", (profileName) => {
+    for (const enabled of [false, true]) {
+      const g = generate({ "bugfix.levelGeneration": enabled }, true, { profileName });
+      if (enabled) expect(stairs(g, neoCore.FEAT.LESS)).toHaveLength(0);
+      else expect(stairs(g, neoCore.FEAT.LESS).length).toBeGreaterThan(0);
+      expect(stairs(g, neoCore.FEAT.MORE).length).toBeGreaterThan(0);
+      expect(g.dun.forcedDescent).toBe(enabled);
+    }
+  });
+
+  it("preserves terrain, connectors, and RNG with the toggle off", () => {
+    expect(fingerprint(generate({ "bugfix.levelGeneration": false }, true))).toEqual(fingerprint(generate({}, true)));
+  });
+
+  it.each([false, true])("reads the forced-descent birth option during game startup with the toggle %s", (enabled) => {
+    const game = startGame(pack, {
+      seed: 6700, depth: 30, generate: { profileName: "classic" },
+      optionOverrides: { birth_force_descend: true },
+      modHooks: hooksFor({ "bugfix.levelGeneration": enabled }),
+    });
+    const up = game.booted.joins.filter((join) => join.feat === neoCore.FEAT.LESS);
+    if (enabled) expect(up).toHaveLength(0);
+    else expect(up.length).toBeGreaterThan(0);
+  });
+
+  it("preserves terrain, connectors, and RNG when forced descent is off", () => {
+    expect(fingerprint(generate({ "bugfix.levelGeneration": true }, false))).toEqual(fingerprint(generate({}, false)));
+  });
+
+  it("keeps the seeded reciprocal up connector without adding another", () => {
+    const connector = { grid: { x: 20, y: 20 }, feat: neoCore.FEAT.LESS };
+    const g = generate({ "bugfix.levelGeneration": true }, true, {
+      persist: true, hasAdjacentAbove: true,
+      joinInfo: { join: [connector], oneOffAbove: [], oneOffBelow: [] },
+    });
+    expect(stairs(g, neoCore.FEAT.LESS).map(({ grid, feat }) => ({ grid, feat }))).toEqual([connector]);
+    expect(g.c.feat(connector.grid)).toBe(neoCore.FEAT.LESS);
+  });
+
+  it("keeps the seeded arrival stair without adding other up stairs", () => {
+    const g = generate({ "bugfix.levelGeneration": true }, true, { createStair: "up" });
+    expect(g.c.feat(g.playerSpot!)).toBe(neoCore.FEAT.LESS);
+    expect(stairs(g, neoCore.FEAT.LESS)).toHaveLength(1);
+  });
+
+  it.each(["town", "ordinary", "quest", "bottom"])("selects allowed random stairs on a %s level", (level) => {
+    for (const enabled of [false, true]) {
+      const game = policyArena(6700);
+      const reg = game.booted.registries;
+      const dun = new neoCore.Dun(reg.constants);
+      dun.forcedDescent = hooksFor({ "bugfix.levelGeneration": enabled }).forcedDescentStairs?.() ?? false;
+      const g = new neoCore.Gen(new neoCore.Chunk(reg.features, 9, 9), new Rng(1), reg.features, reg.constants, dun, null, null);
+      g.c.depth = level === "town" ? 0 : level === "bottom" ? reg.constants.maxDepth - 1 : 30;
+      const grid = { x: 4, y: 4 };
+      g.c.setFeat(grid, neoCore.FEAT.FLOOR);
+      neoCore.placeRandomStairs(g, grid, level === "quest");
+      const blocked = level === "quest" || level === "bottom";
+      expect(g.c.feat(grid)).toBe(enabled ? (blocked ? neoCore.FEAT.FLOOR : neoCore.FEAT.MORE) : (blocked ? neoCore.FEAT.LESS : neoCore.FEAT.MORE));
+    }
+  });
+
+  it.each(["ordinary", "quest", "bottom", "option off"])("applies CREATE_STAIRS on a %s level before moving objects", (level) => {
+    const outcomes = [];
+    for (const enabled of [false, true]) {
+      const game = policyArena(6700);
+      const { state } = game;
+      state.options = new neoCore.OptionState({ overrides: { birth_force_descend: level !== "option off" } });
+      state.modHooks = hooksFor({ "bugfix.levelGeneration": enabled });
+      if (level === "bottom") state.chunk.depth = state.z.maxDepth - 1;
+      const grid = { ...state.actor.grid };
+      const reg = game.booted.registries.objects;
+      const kind = reg.kinds.find((k) => k.tval === neoCore.TV.ARROW)!;
+      const obj = objectPrep(new Rng(1), reg, game.booted.registries.constants, kind, 0, "minimise");
+      expect(neoCore.floorCarry(state, grid, obj)).toBe(true);
+      const messages: string[] = [];
+      const ident = { value: false };
+      const before = state.rng.getState();
+      const result = game.effects!.effectSimple(neoCore.EF.CREATE_STAIRS, {
+        rng: state.rng, messages: { msg: (text) => messages.push(text) },
+        game: { state, teleport: { isQuest: () => level === "quest" } },
+      }, { origin: { what: "player" }, ident });
+      const blocked = enabled && (level === "quest" || level === "bottom");
+      expect(result).toBe(!blocked);
+      expect(ident.value).toBe(true);
+      if (blocked) {
+        expect(state.chunk.feat(grid)).toBe(neoCore.FEAT.FLOOR);
+        expect(messages).toEqual(["Nothing happens!"]);
+        expect(neoCore.floorPile(state, grid)).toContain(obj);
+        expect(state.rng.getState()).toEqual(before);
+      } else {
+        if (level === "quest" || level === "bottom") expect(state.chunk.feat(grid)).toBe(neoCore.FEAT.LESS);
+        else if (enabled && level !== "option off") expect(state.chunk.feat(grid)).toBe(neoCore.FEAT.MORE);
+        expect(neoCore.floorPile(state, grid)).not.toContain(obj);
+        expect(state.chunk.isStairs(grid)).toBe(true);
+      }
+      outcomes.push({ result, feat: state.chunk.feat(grid), messages, objectGrid: { ...obj.grid }, rng: state.rng.getState() });
+    }
+    if (level === "option off") expect(outcomes[1]).toEqual(outcomes[0]);
+  });
+});
+
+describe("unlit terrain memory - bugfix.stateIntegrity (#6731)", () => {
+  it.each([
+    [0, false, false, "wall"],
+    [-1, false, false, "wall"],
+    [1, false, false, "wall"],
+    [0, true, false, "wall"],
+    [-1, true, false, "wall"],
+    [1, true, true, "wall"],
+    [0, false, false, "floor"],
+    [0, false, false, "unknown"],
+  ] as const)("Core updates memory for light %i, UNLIGHT %s, blindness %s and remembered %s", (light, unlight, blind, terrain) => {
+    for (const enabled of [false, true]) {
+      const { state } = policyArena(6731);
+      const grid = state.actor.grid;
+      const remembered = terrain === "wall" ? neoCore.FEAT.GRANITE : neoCore.FEAT.FLOOR;
+      state.known.feat[grid.y * state.known.width + grid.x] = terrain === "unknown" ? -1 : remembered;
+      state.chunk.sqinfoOff(grid, neoCore.SQUARE.SEEN);
+      state.actor.light = light;
+      state.actor.unlight = unlight;
+      state.actor.player.timed[neoCore.TMD.BLIND] = blind ? 1 : 0;
+      const policy = policyRegistrations({ "bugfix.stateIntegrity": enabled }).forgetUnlitImpassableTerrain;
+      expect(policy).toBe(enabled ? true : undefined);
+      expect(policyRegistrations({ "bugfix.combatFixes": true }).forgetUnlitImpassableTerrain).toBeUndefined();
+      state.modHooks = policy ? { forgetUnlitImpassableTerrain: () => policy } : {};
+      neoCore.noteSpots(state);
+      const forgotten = terrain === "unknown" ||
+        (terrain === "wall" && (blind || (enabled && light <= 0 && !unlight)));
+      expect(neoCore.knownFeat(state, grid)).toBe(forgotten ? -1 : remembered);
+    }
+  });
+});
+
+describe("monster lore completeness - bugfix.stateIntegrity (#6715)", () => {
+  it.each(["known", "missing", "extra spell"] as const)("Core checks %s race lore with the policy on and off", (knowledge) => {
+    for (const enabled of [false, true]) {
+      const game = policyArena(6715);
+      const state = game.state;
+      const original = game.booted.registries.monsters.races.find((r) => r.name === "kobold archer")!;
+      const race = { ...original, flags: new FlagSet(RF_SIZE) };
+      race.flags.on(RF.UNIQUE);
+      const lore = neoCore.getLore(state.lore, race);
+      lore.allKnown = false;
+      lore.armourKnown = lore.dropKnown = lore.sleepKnown = lore.spellFreqKnown = true;
+      lore.blowKnown.fill(true);
+      lore.flags.copy(race.flags);
+      lore.spellFlags.copy(race.spellFlags);
+      if (knowledge === "missing") lore.flags.bits.fill(0x80);
+      if (knowledge === "extra spell") {
+        lore.flags.setall();
+        lore.spellFlags.on(neoCore.RSF.SHRIEK);
+      }
+      const policy = policyRegistrations({ "bugfix.stateIntegrity": enabled }).monsterLoreCompleteness;
+      expect(policy).toBe(enabled ? true : undefined);
+      expect(policyRegistrations({ "bugfix.combatFixes": true }).monsterLoreCompleteness).toBeUndefined();
+      state.modHooks = policy ? { monsterLoreCompleteness: () => policy } : {};
+      expect(neoCore.loreIsFullyKnown(state.lore, race)).toBe(
+        knowledge === "known" ? enabled : knowledge === "missing" && !enabled,
+      );
+    }
+  });
+
+  it.each([false, true])("Core learns display flags at first sight and generation flags at death with state integrity %s", (enabled) => {
+    const game = policyArena(6715);
+    const state = game.state;
+    const race = game.booted.registries.monsters.races.find((r) => r.name === "kobold archer")!;
+    const mon = neoCore.blankMonster(race);
+    mon.midx = 1;
+    mon.grid = { x: 9, y: 10 };
+    state.monsters[1] = mon;
+    state.chunk.setMon(mon.grid, 1);
+    state.chunk.sqinfoOn(mon.grid, neoCore.SQUARE.VIEW);
+    state.chunk.sqinfoOn(mon.grid, neoCore.SQUARE.SEEN);
+    const lore = neoCore.getLore(state.lore, race);
+    lore.flags.wipe();
+    lore.sights = lore.tkills = 0;
+    lore.allKnown = false;
+    const policy = policyRegistrations({ "bugfix.stateIntegrity": enabled }).monsterLoreCompleteness;
+    expect(policy).toBe(enabled ? true : undefined);
+    state.modHooks = policy ? { monsterLoreCompleteness: () => policy } : {};
+    neoCore.updateMon(state, mon, true);
+    expect(lore.sights).toBe(1);
+    expect(lore.flags.has(RF.ATTR_MULTI)).toBe(enabled);
+    expect(lore.flags.has(RF.FORCE_SLEEP)).toBe(false);
+    lore.tkills = 1;
+    neoCore.loreUpdate(race, lore);
+    expect(lore.flags.has(RF.ATTR_MULTI)).toBe(enabled);
+    expect(lore.flags.has(RF.FORCE_SLEEP)).toBe(enabled);
+    expect(lore.flags.has(RF.FORCE_DEPTH)).toBe(true);
+  });
+});
+
+describe("monster own-drop thefts - bugfix.stateIntegrity (#6774)", () => {
+  it.each([
+    ["own drop", 0], ["own drop", 65534], ["own drop", 65535],
+    ["other drop", 0], ["other drop", 65534], ["other drop", 65535],
+    ["no origin", 0], ["no origin", 65534], ["no origin", 65535],
+  ] as const)("Core counts theft of %s from counter %i with the policy on and off", (origin, initial) => {
+    for (const enabled of [false, true]) {
+      const game = policyArena(6774);
+      const state = game.state;
+      const reg = game.booted.registries.objects;
+      const race = game.booted.registries.monsters.races.find((r) => r.name === "kobold archer")!;
+      const mon = neoCore.blankMonster(race);
+      mon.midx = 1;
+      mon.grid = { x: 9, y: 10 };
+      mon.mspeed = 110;
+      state.monsters[1] = mon;
+      state.chunk.setMon(mon.grid, 1);
+      const kind = reg.kinds.find((k) => k.tval === neoCore.TV.GOLD)!;
+      const obj = objectPrep(new Rng(1), reg, game.booted.registries.constants, kind, 0, "minimise");
+      obj.pval = 17;
+      obj.heldMIdx = 1;
+      obj.originRace = origin === "own drop" ? race.ridx : origin === "other drop" ? race.ridx + 1 : 0;
+      mon.heldObj.push(obj);
+      const lore = neoCore.getLore(state.lore, race);
+      lore.thefts = initial;
+      state.actor.player.timed.fill(0);
+      state.playerState!.pflags.on(neoCore.PF.STEAL);
+      const skills = [...state.actor.combat.skills];
+      skills[neoCore.SKILL.STEALTH] = 1000;
+      state.actor.combat = { ...state.actor.combat, skills };
+      const policy = policyRegistrations({ "bugfix.stateIntegrity": enabled }).monsterOwnDropThefts;
+      expect(policy).toBe(enabled ? true : undefined);
+      expect(policyRegistrations({ "bugfix.combatFixes": true }).monsterOwnDropThefts).toBeUndefined();
+      state.modHooks = policy ? { monsterOwnDropThefts: () => policy } : {};
+      const steal = game.registry.get("steal");
+      expect(steal).toBeTypeOf("function");
+      const gold = state.actor.player.au;
+      expect(steal!(state, { code: "steal", dir: 6 })).toBe(state.z.moveEnergy);
+      expect(state.actor.player.au).toBe(gold + 17);
+      expect(mon.heldObj).toEqual([]);
+      expect(obj.heldMIdx).toBe(0);
+      expect(lore.thefts).toBe(enabled ? initial + (origin === "own drop" && initial < 65535 ? 1 : 0) : initial + 1);
+    }
+  });
+});
+
+describe("complete rest - bugfix.stateIntegrity (#6803)", () => {
+  const defaultEffects = [
+    "BLIND", "CONFUSED", "POISONED", "AFRAID", "TERROR", "STUN",
+    "CUT", "SLOW", "PARALYZED", "IMAGE",
+  ];
+  const completeEffects = [...defaultEffects, "AMNESIA", "SCRAMBLE"];
+  const policiesFor = (enabled: boolean) => plugin.policies({
+    ...hookContext(), flags: { "bugfix.stateIntegrity": enabled },
+  });
+
+  it("declares the ten default effects plus amnesia and scramble, only while on", () => {
+    expect(policiesFor(true)?.completeRestEffects).toEqual(completeEffects);
+    expect(checkApi2Policies(policiesFor(true))).toBeNull();
+    expect(policiesFor(false)).toBeUndefined();
+    expect(plugin.policies({ ...hookContext(), flags: {} })).toBeUndefined();
+  });
+
+  it("keeps the armour floor and rest policies independent when both flags are on", () => {
+    const policies = plugin.policies({ ...hookContext(), flags: {
+      "bugfix.stateIntegrity": true, "bugfix.armourValueFloor": true,
+    } });
+    expect(policies?.completeRestEffects).toEqual(completeEffects);
+    expect(policies?.valueFloor).toEqual(plugin.policies({
+      ...hookContext(), flags: { "bugfix.armourValueFloor": true },
+    })?.valueFloor);
+    expect(checkApi2Policies(policies)).toBeNull();
+  });
+
+  it.each(completeEffects)("waits out %s in core with the policy, preserving the default when off", (name) => {
+    const game = startGame(pack, { seed: 6803, depth: 1 });
+    const state = game.state;
+    const player = state.actor.player;
+    player.chp = player.mhp;
+    player.csp = player.msp;
+    player.timed.fill(0);
+    player.wordRecall = 0;
+    player.deepDescent = 0;
+    const idx = neoCore.timedNameToIdx(name);
+    expect(idx).toBeGreaterThanOrEqual(0);
+    player.timed[idx] = 1;
+
+    const manifest = validateManifest(JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8")));
+    const effects = api2PolicyEffects(policiesFor(true)!, (capability) => manifest.capabilities!.includes(capability));
+    expect(typeof effects.hooks.completeRestEffects).toBe("function");
+    state.modHooks = { completeRestEffects: effects.hooks.completeRestEffects! };
+    expect(neoCore.playerRestingCompleteMet(state, neoCore.REST_COMPLETE)).toBe(false);
+    expect(neoCore.playerRestingCompleteMet(state, neoCore.REST_ALL_POINTS)).toBe(true);
+    player.timed[idx] = 0;
+    expect(neoCore.playerRestingCompleteMet(state, neoCore.REST_COMPLETE)).toBe(true);
+
+    player.timed[idx] = 1;
+    const disabled = api2PolicyEffects(policiesFor(false) ?? {}).hooks;
+    expect(disabled.completeRestEffects).toBeUndefined();
+    state.modHooks = {};
+    expect(neoCore.playerRestingCompleteMet(state, neoCore.REST_COMPLETE)).toBe(!defaultEffects.includes(name));
+  });
+});
+
 /**
  * bugfix.armourValueFloor (#179): the mod declares a `valueFloor` policy and the
  * game prices with its own formula. What the floor computes, against the real
@@ -836,12 +1651,12 @@ describe("#4666: packOverflowVictim redirects to the item that left the quiver (
  */
 describe("valueFloor declaration - bugfix.armourValueFloor (#179)", () => {
   it("declares nothing while the flag is absent or off", () => {
-    expect(plugin.policies({ id: "bug-fixes", flags: {} })).toBeUndefined();
-    expect(plugin.policies({ id: "bug-fixes", flags: { "bugfix.armourValueFloor": false } })).toBeUndefined();
+    expect(plugin.policies({ ...hookContext(), flags: {} })).toBeUndefined();
+    expect(plugin.policies({ ...hookContext(), flags: { "bugfix.armourValueFloor": false } })).toBeUndefined();
   });
 
   it("declares the nine armour tvals in list-tvals.h order, and the host accepts the declaration", () => {
-    const policies = plugin.policies({ id: "bug-fixes", flags: { "bugfix.armourValueFloor": true } });
+    const policies = plugin.policies({ ...hookContext(), flags: { "bugfix.armourValueFloor": true } });
     expect(Object.keys(policies ?? {})).toEqual(["valueFloor"]);
     expect(checkApi2Policies(policies ?? {})).toBeNull();
     expect(policies?.valueFloor).toMatchObject({

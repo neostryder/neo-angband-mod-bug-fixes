@@ -51,7 +51,7 @@ import { allowArtifactCommit, allowPartialStackMerge, packOverflowVictim } from 
 const ARMOUR_TVALS = [10, 11, 12, 13, 14, 15, 16, 17, 18] as const;
 
 export default {
-  api: ">=2.0.0 <3.0.0",
+  api: ">=2.4.0 <3.0.0",
 
   hooks({ flags }: Api2HookContext): Api2Hooks {
     const hooks: Api2Hooks = {};
@@ -115,6 +115,38 @@ export default {
   },
 
   policies({ flags }: Api2HookContext): Api2Policies | undefined {
+    const policies: Api2Policies = {
+      /* Upstream 27a260501 forbids new up stairs under forced descent. */
+      ...(flags["bugfix.levelGeneration"] === true ? { forcedDescentStairs: true } : {}),
+      /* Upstream 41319eef9 waits out amnesia and scrambled stats as well. */
+      ...(flags["bugfix.stateIntegrity"] === true ? {
+        /* Upstream 0347703f7 reports only bits removed by intersections. */
+        flagIntersectionResult: "removedBits",
+        /* Upstream e71cc96e8 refreshes derived state only on a level change. */
+        experienceUpdates: "levelChangeOnly",
+        /* Upstream caff97e09 restores knowledge and historical noise on load. */
+        loadRehydration: { objectKnowledge: true, noise: "restoreOrRebuild" },
+        completeRestEffects: [
+          "BLIND", "CONFUSED", "POISONED", "AFRAID", "TERROR", "STUN",
+          "CUT", "SLOW", "PARALYZED", "IMAGE", "AMNESIA", "SCRAMBLE",
+        ],
+        /* Upstream 1d2ad35a2 and fc29847fd treat nonpositive light as dark. */
+        forgetUnlitImpassableTerrain: true,
+        /* Upstream 29985cd05 requires knowledge of every actual race flag. */
+        monsterLoreCompleteness: true,
+        /* Upstream 9f5b723ad excludes acquired loot and caps the theft counter. */
+        monsterOwnDropThefts: true,
+      } : {}),
+      /* Upstream dd0e40858 restores the percentage threshold for archers. */
+      ...(flags["bugfix.combatFixes"] === true ? {
+        monsterArcheryFrequency: { greaterThan: 25 },
+        /* Upstream b4fb34b36 pushes targets away from the explosion. */
+        forceFromBlastCenter: true,
+        /* Upstream 6772cd485 uses the inspection state's missile skills. */
+        missileCritFromState: true,
+      } : {}),
+    };
+
     /*
      * bugfix.armourValueFloor (#179): an enchanted armour item is never priced
      * below the cheapest ordinary item of its own class with strictly more
@@ -122,16 +154,19 @@ export default {
      * is what armour-value.ts specifies. `requiresReload` on the manifest rule
      * is why the declaration is read once at load.
      */
-    if (flags["bugfix.armourValueFloor"] !== true) return undefined;
-    return {
-      valueFloor: {
-        kind: "valueFloor",
-        tvals: ARMOUR_TVALS,
-        appliesTo: "egoOrPositiveToA",
-        comparison: "cheapestPlainSameTvalWithStrictlyGreaterAc",
-        price: "objectValueReal",
-      },
-    };
+    if (flags["bugfix.armourValueFloor"] === true) {
+      return {
+        ...policies,
+        valueFloor: {
+          kind: "valueFloor",
+          tvals: ARMOUR_TVALS,
+          appliesTo: "egoOrPositiveToA",
+          comparison: "cheapestPlainSameTvalWithStrictlyGreaterAc",
+          price: "objectValueReal",
+        },
+      };
+    }
+    return Object.keys(policies).length > 0 ? policies : undefined;
   },
 
   /*
