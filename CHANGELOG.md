@@ -20,6 +20,8 @@ were not retagged.
 
 ## [Unreleased]
 
+## 1.4.0-beta.3 - 2026-12-04
+
 ### Added
 
 - [Visible] [Balance] **A new Combat fixes toggle (`bugfix.combatFixes`, on by default) changes which monsters hang back to shoot and which way explosions knock creatures.** Monsters that use breath and other innate attacks on more than a quarter of their turns keep their distance and shoot, where 4.2.6 made monsters that rarely used those attacks hang back (upstream dd0e40858). Explosions that knock creatures back push them away from the center of the blast instead of away from the caster, a creature at the center goes in a random direction, and bolts and beams still push away from where they came from (upstream b4fb34b36). The toggle needs Neo Angband with mod API 2.2.0.
