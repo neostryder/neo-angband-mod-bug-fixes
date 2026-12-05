@@ -28,6 +28,7 @@ were not retagged.
 
 - [Visible] **State integrity fixes now needs a reload when switched on or off.** It wraps the rest action when the game starts, so it is the one Rules toggle that no longer applies at once.
 - [Visible] [Compatibility] **Bug Fixes now needs Neo Angband with mod API 2.4.0.** The new fixes rely on rules that first appear in that API, so the mod declares ">=2.4.0 <3.0.0" and no longer supports 2.2.0 or 2.3.0.
+- [Visible] [Compatibility] **Bug Fixes now needs Neo Angband 1.23.0-beta.5 or later.** An older game will not enable the mod, so update the game first. The required mod API range is still 2.4.0 up to, but not including, 3.0.0.
 
 ### Fixed
 
