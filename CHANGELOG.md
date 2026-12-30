@@ -20,6 +20,8 @@ were not retagged.
 
 ## [Unreleased]
 
+## 1.4.0-beta.4 - 2026-12-29
+
 ### Changed
 
 - [Visible] [Compatibility] The mod now requires Neo Angband 1.23.0-beta.6 or later.
